@@ -3195,7 +3195,7 @@ impl RustCord {
             ui,
             t,
             "Enable In-Game Voice Overlay",
-            "Shows a transparent, click-through widget over borderless/windowed games with who is in voice, speaking, muted or streaming (Go Live).",
+            "Shows a transparent, click-through voice widget over borderless/windowed games with who is in voice, speaking, muted or streaming (Go Live).",
             self.voice_ui.prefs.overlay_enabled,
         ) {
             self.voice_ui.prefs.overlay_enabled = v;
@@ -3207,13 +3207,46 @@ impl RustCord {
         if let Some(v) = toggle_row(
             ui,
             t,
-            "Hide while RustCord is focused",
-            "Only show the overlay when you switch to a game or another window.",
-            self.voice_ui.prefs.overlay_hide_focused,
+            "Only show in games",
+            "Automatically appears over fullscreen/borderless and detected games instead of your desktop or browser. Press the lock shortcut anytime in a call to preview or move it.",
+            self.voice_ui.prefs.overlay_only_in_games,
         ) {
-            self.voice_ui.prefs.overlay_hide_focused = v;
+            self.voice_ui.prefs.overlay_only_in_games = v;
             self.voice_ui.changed();
         }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Only show speaking users",
+            "Hide silent participants from the overlay until they speak or stream.",
+            self.voice_ui.prefs.overlay_only_speaking,
+        ) {
+            self.voice_ui.prefs.overlay_only_speaking = v;
+            self.voice_ui.changed();
+        }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Large avatars",
+            "Use larger 32 px avatars in the voice overlay instead of compact 24 px ones.",
+            self.voice_ui.prefs.overlay_large_avatars,
+        ) {
+            self.voice_ui.prefs.overlay_large_avatars = v;
+            self.voice_ui.changed();
+        }
+        ui.add_space(6.0);
+        field_label(ui, t, "Display Names");
+        for (mode, title, desc) in [
+            (crate::voice_call::OverlayNames::Always, "Always", "Show participant names next to their avatars."),
+            (crate::voice_call::OverlayNames::Speaking, "Only While Speaking", "Only show someone's name pill while they are talking."),
+            (crate::voice_call::OverlayNames::Never, "Never", "Show only avatars in the overlay."),
+        ] {
+            if radio_row(ui, t, title, desc, self.voice_ui.prefs.overlay_names == mode) && self.voice_ui.prefs.overlay_names != mode {
+                self.voice_ui.prefs.overlay_names = mode;
+                self.voice_ui.changed();
+            }
+        }
+        ui.add_space(8.0);
         let rec_id = egui::Id::new("settings_overlay_key_recording");
         let recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
         let key = self.voice_ui.prefs.overlay_key;
@@ -3253,7 +3286,7 @@ impl RustCord {
                 self.overlay.unlocked = !self.overlay.unlocked;
             }
         } else {
-            note(ui, t, "Join a call and press the shortcut to unlock, drag, or reset the overlay.");
+            note(ui, t, "Join a call and press the shortcut to unlock, drag, or preview the overlay.");
         }
         ui.add_space(8.0);
     }

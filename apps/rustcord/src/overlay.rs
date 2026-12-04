@@ -7,6 +7,7 @@
 //! quick mute/deafen/disconnect/watch actions without stealing game focus.
 
 use crate::app::RustCord;
+use crate::voice_call::OverlayNames;
 use discord::model::Id;
 use eframe::egui;
 #[cfg(not(windows))]
@@ -22,29 +23,27 @@ use eframe::egui::{Color32, FontFamily, FontId};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(windows)]
-fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(BOLD.into()))
-}
-
+const MAX_PILL_W: f32 = 224.0;
 #[cfg(windows)]
-const WIDGET_W: f32 = 264.0;
+const MIN_UNLOCKED_W: f32 = 256.0;
 #[cfg(windows)]
 const PAD: f32 = 6.0;
 #[cfg(windows)]
 const HEADER_H: f32 = 32.0;
 #[cfg(windows)]
-const ROW_H: f32 = 32.0;
-#[cfg(windows)]
 const ROW_GAP: f32 = 4.0;
 #[cfg(windows)]
 const MAX_ROWS: usize = 10;
-#[cfg(windows)]
-const AVATAR_SIZE: f32 = 28.0;
 #[cfg(windows)]
 const DEFAULT_POS: (i32, i32) = (20, 20);
 
 #[cfg(windows)]
 const TILE_COLORS: [u32; 8] = [0x3d4f9f, 0x2e7470, 0x6d3f86, 0x8a5130, 0x2f6497, 0x5d6e2e, 0x96405f, 0x4b5470];
+
+#[cfg(windows)]
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(BOLD.into()))
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +55,7 @@ pub enum OverlayAction {
     Moved(i32, i32),
     SetUnlocked(bool),
     Hover(Option<usize>),
+    GameActive(bool),
 }
 
 #[cfg(windows)]
@@ -74,6 +74,7 @@ pub enum HitAction {
     ToggleMute,
     ToggleDeafen,
     Disconnect,
+    Lock,
     WatchStream(u64),
 }
 
@@ -93,13 +94,15 @@ struct RowKey {
 #[cfg(windows)]
 #[derive(PartialEq, Eq)]
 struct RenderKey {
+    channel_name: String,
     rows: Vec<RowKey>,
     extra: usize,
     unlocked: bool,
     self_muted: bool,
     self_deaf: bool,
     hover: Option<usize>,
-    key_label: String,
+    names_mode: OverlayNames,
+    large_avatars: bool,
     ppp_bits: u32,
     pos: (i32, i32),
     avatar_gen: usize,
@@ -108,6 +111,8 @@ struct RenderKey {
 #[derive(Default)]
 pub struct OverlayState {
     pub unlocked: bool,
+    #[cfg(windows)]
+    game_active: bool,
     #[cfg(windows)]
     hover: Option<usize>,
     #[cfg(windows)]
@@ -197,17 +202,19 @@ impl RustCord {
                         }
                     }
                     OverlayAction::Hover(h) => self.overlay.hover = h,
+                    OverlayAction::GameActive(g) => self.overlay.game_active = g,
                 }
             }
 
             let in_call = self.voice.is_some();
             let enabled = self.voice_ui.prefs.overlay_enabled && in_call;
+            let has_rpc_game = !self.rpc_activities.is_empty();
             if let Some(h) = &self.overlay.handle {
-                h.set_hotkey(enabled, self.voice_ui.prefs.overlay_key);
+                h.configure(enabled, self.voice_ui.prefs.overlay_key, self.hwnd, has_rpc_game);
             }
 
-            let focused = crate::tray::is_foreground(self.hwnd).unwrap_or(false);
-            let show = enabled && (self.overlay.unlocked || !self.voice_ui.prefs.overlay_hide_focused || !focused);
+            let game_ok = !self.voice_ui.prefs.overlay_only_in_games || self.overlay.game_active;
+            let show = enabled && (self.overlay.unlocked || game_ok);
             if !show {
                 if self.overlay.visible {
                     self.overlay.visible = false;
@@ -226,18 +233,28 @@ impl RustCord {
             let Some(v) = self.voice.as_ref() else { return };
             let channel = v.channel;
             let gid = v.guild;
+            let channel_name = self
+                .store
+                .channels
+                .get(&channel)
+                .map(|c| self.store.label(c))
+                .unwrap_or_else(|| "Voice".into());
             let me = self.store.me_id();
             let mut ids = self.store.voice.get(&channel).cloned().unwrap_or_default();
             if let Some(me) = me {
                 ids.retain(|u| *u != me);
                 ids.insert(0, me);
             }
+            if self.voice_ui.prefs.overlay_only_speaking && !self.overlay.unlocked {
+                ids.retain(|id| self.is_speaking(*id) || self.store.voice_flags.get(id).is_some_and(|f| f.streaming));
+            }
             let total = ids.len();
             let extra = total.saturating_sub(MAX_ROWS);
             ids.truncate(MAX_ROWS);
 
             let ppp = ctx.pixels_per_point().max(1.0);
-            let av_px = (AVATAR_SIZE * ppp).round().max(16.0) as u32;
+            let av_size = if self.voice_ui.prefs.overlay_large_avatars { 32.0 } else { 24.0 };
+            let av_px = (av_size * ppp).round().max(16.0) as u32;
             let mut rows = Vec::with_capacity(ids.len());
             for id in ids {
                 let is_me = Some(id) == me;
@@ -264,15 +281,16 @@ impl RustCord {
             }
 
             let pos = self.voice_ui.prefs.overlay_pos.unwrap_or(DEFAULT_POS);
-            let key_label = shortcut_label(self.voice_ui.prefs.overlay_key);
             let key = RenderKey {
+                channel_name,
                 rows,
                 extra,
                 unlocked: self.overlay.unlocked,
                 self_muted: self.self_mute || self.self_deaf,
                 self_deaf: self.self_deaf,
                 hover: self.overlay.hover,
-                key_label,
+                names_mode: self.voice_ui.prefs.overlay_names,
+                large_avatars: self.voice_ui.prefs.overlay_large_avatars,
                 ppp_bits: ppp.to_bits(),
                 pos,
                 avatar_gen: self.overlay.avatar_gen,
@@ -326,12 +344,10 @@ fn decode_circle_avatar(bytes: &[u8], size: u32) -> Option<tiny_skia::Pixmap> {
     let rgba = img.resize_exact(size, size, image::imageops::FilterType::Triangle).to_rgba8();
     let mut px = tiny_skia::Pixmap::new(size, size)?;
     let r = size as f32 / 2.0;
-    let cx = r;
-    let cy = r;
     for y in 0..size {
         for x in 0..size {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
+            let dx = x as f32 + 0.5 - r;
+            let dy = y as f32 + 0.5 - r;
             let dist = (dx * dx + dy * dy).sqrt();
             let edge = (r - dist + 0.5).clamp(0.0, 1.0);
             if edge <= 0.0 {
@@ -353,17 +369,95 @@ fn decode_circle_avatar(bytes: &[u8], size: u32) -> Option<tiny_skia::Pixmap> {
 }
 
 #[cfg(windows)]
+struct PreparedRow {
+    row: RowKey,
+    show_name: bool,
+    name_galley: Option<std::sync::Arc<egui::Galley>>,
+    status_galley: Option<std::sync::Arc<egui::Galley>>,
+    live_galley: Option<std::sync::Arc<egui::Galley>>,
+    initial_galley: Option<std::sync::Arc<egui::Galley>>,
+    pill_w: f32,
+}
+
+#[cfg(windows)]
 fn render_overlay(
     ctx: &egui::Context,
     key: &RenderKey,
     avatars: &HashMap<String, Option<tiny_skia::Pixmap>>,
     ppp: f32,
 ) -> Option<(Vec<u8>, i32, i32, Vec<Hitbox>)> {
+    let av_size = if key.large_avatars { 32.0 } else { 24.0 };
+    let row_h = if key.large_avatars { 36.0 } else { 28.0 };
+    let pill_h = if key.large_avatars { 28.0 } else { 24.0 };
+    let font_size = if key.large_avatars { 13.5 } else { 12.5 };
+    let av_px = (av_size * ppp).round().max(16.0) as u32;
+
+    // First pass: lay out text and measure exact shrink-wrapped row widths (like Discord v3).
+    let mut prepared = Vec::with_capacity(key.rows.len());
+    let mut max_row_w = if key.unlocked { MIN_UNLOCKED_W } else { 0.0_f32 };
+    for row in &key.rows {
+        let show_name = match key.names_mode {
+            OverlayNames::Always => true,
+            OverlayNames::Speaking => row.speaking || key.unlocked,
+            OverlayNames::Never => key.unlocked,
+        };
+        let has_avatar = row.avatar.as_ref().is_some_and(|u| avatars.get(&format!("{u}@{av_px}")).is_some_and(Option::is_some));
+        let initial_galley = if !has_avatar {
+            let ch = row.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+            Some(ctx.fonts(|f| f.layout_no_wrap(ch, bold(if key.large_avatars { 13.5 } else { 11.5 }), Color32::WHITE)))
+        } else {
+            None
+        };
+        let status_galley = if row.deafened || row.muted {
+            let glyph = if row.deafened { icon::DEAFENED } else { icon::MIC_OFF };
+            Some(ctx.fonts(|f| f.layout_no_wrap(glyph.into(), icon_font(12.0), Color32::from_rgb(0xf2, 0x3f, 0x43))))
+        } else {
+            None
+        };
+        let live_galley = row.streaming.then(|| ctx.fonts(|f| f.layout_no_wrap("LIVE".into(), bold(9.5), Color32::WHITE)));
+        let name_galley = show_name.then(|| {
+            let color = if row.speaking { Color32::WHITE } else { Color32::from_rgb(0xdc, 0xdd, 0xde) };
+            ctx.fonts(|f| f.layout_no_wrap(row.name.clone(), medium(font_size), color))
+        });
+
+        let mut badges_w = 0.0_f32;
+        if let Some(g) = &status_galley {
+            badges_w += g.size().x + 6.0;
+        }
+        if let Some(g) = &live_galley {
+            badges_w += g.size().x + 10.0 + 6.0;
+        }
+        let name_w = name_galley.as_ref().map_or(0.0, |g| g.size().x.min(156.0));
+        let pill_w = if name_galley.is_some() || badges_w > 0.0 {
+            let pad_l = if name_galley.is_some() { 8.0 } else { 6.0 };
+            let pad_r = if badges_w > 0.0 { 2.0 } else { 8.0 };
+            (pad_l + name_w + if name_galley.is_some() && badges_w > 0.0 { 6.0 } else { 0.0 } + badges_w + pad_r).min(MAX_PILL_W)
+        } else {
+            0.0
+        };
+        let row_w = av_size + if pill_w > 0.0 { 6.0 + pill_w } else { 0.0 };
+        max_row_w = max_row_w.max(row_w);
+        prepared.push(PreparedRow {
+            row: row.clone(),
+            show_name,
+            name_galley,
+            status_galley,
+            live_galley,
+            initial_galley,
+            pill_w,
+        });
+    }
+
+    let extra_galley = (key.extra > 0).then(|| ctx.fonts(|f| f.layout_no_wrap(format!("+{} more", key.extra), medium(11.5), Color32::from_rgb(0xb5, 0xba, 0xc1))));
+    if let Some(g) = &extra_galley {
+        max_row_w = max_row_w.max(av_size + 6.0 + g.size().x + 16.0);
+    }
+
     let header_space = if key.unlocked { HEADER_H + 6.0 } else { 0.0 };
-    let rows_h = key.rows.len() as f32 * ROW_H + key.rows.len().saturating_sub(1) as f32 * ROW_GAP;
-    let extra_h = if key.extra > 0 { 22.0 + ROW_GAP } else { 0.0 };
-    let total_w = WIDGET_W + PAD * 2.0;
-    let total_h = (PAD * 2.0 + header_space + rows_h + extra_h).max(44.0);
+    let rows_h = if prepared.is_empty() { 0.0 } else { prepared.len() as f32 * row_h + (prepared.len() - 1) as f32 * ROW_GAP };
+    let extra_h = if extra_galley.is_some() { 20.0 + ROW_GAP } else { 0.0 };
+    let total_w = (max_row_w + PAD * 2.0).max(64.0);
+    let total_h = (PAD * 2.0 + header_space + rows_h + extra_h).max(40.0);
 
     let px_w = (total_w * ppp).ceil() as u32;
     let px_h = (total_h * ppp).ceil() as u32;
@@ -371,26 +465,20 @@ fn render_overlay(
     let tf = tiny_skia::Transform::from_scale(ppp, ppp);
     let mut hitboxes = Vec::new();
 
-    // Pre-layout text/icons in egui's font manager before grabbing the font atlas.
     let mut y = PAD;
     if key.unlocked {
-        let hdr_rect = (PAD, y, WIDGET_W, HEADER_H);
-        fill_rounded_rect(&mut pixmap, tf, hdr_rect, 8.0, [17, 18, 20, 236]);
-        stroke_rounded_rect(&mut pixmap, tf, hdr_rect, 8.0, 1.0, [88, 101, 242, 185]);
+        let hdr_w = max_row_w;
+        fill_rounded_rect(&mut pixmap, tf, (PAD, y, hdr_w, HEADER_H), 8.0, [17, 18, 20, 238]);
+        stroke_rounded_rect(&mut pixmap, tf, (PAD, y, hdr_w, HEADER_H), 8.0, 1.0, [255, 255, 255, 38]);
 
-        let title = ctx.fonts(|f| f.layout_no_wrap(format!("Overlay · {}", key.key_label), medium(12.0), Color32::from_rgb(0xdb, 0xde, 0xe1)));
+        let title = ctx.fonts(|f| f.layout_no_wrap(key.channel_name.clone(), bold(12.5), Color32::WHITE));
         let btn_size = 22.0;
         let btn_gap = 4.0;
-        let mut bx = PAD + WIDGET_W - 6.0 - btn_size;
+        let mut bx = PAD + hdr_w - 6.0 - btn_size;
         let by = y + (HEADER_H - btn_size) / 2.0;
         let buttons = [
-            (
-                HitAction::Disconnect,
-                HANG_UP,
-                Color32::from_rgb(0xf2, 0x3f, 0x43),
-                [210, 45, 57, 45],
-                [210, 45, 57, 110],
-            ),
+            (HitAction::Lock, icon::LOCK, Color32::from_rgb(0xdb, 0xde, 0xe1), [255, 255, 255, 16], [255, 255, 255, 42]),
+            (HitAction::Disconnect, HANG_UP, Color32::from_rgb(0xf2, 0x3f, 0x43), [210, 45, 57, 45], [210, 45, 57, 110]),
             (
                 HitAction::ToggleDeafen,
                 if key.self_deaf { icon::DEAFENED } else { icon::HEADPHONES },
@@ -423,26 +511,24 @@ fn render_overlay(
             bx -= btn_size + btn_gap;
         }
         let font_img = ctx.fonts(|f| f.image());
-        draw_galley(&mut pixmap, &font_img, &title, PAD + 10.0, y + (HEADER_H - title.size().y) / 2.0, ppp, Some(PAD + WIDGET_W - 92.0));
+        draw_galley(&mut pixmap, &font_img, &title, PAD + 10.0, y + (HEADER_H - title.size().y) / 2.0, ppp, Some(bx + btn_size - 6.0));
         for (g, bx, by, bs) in btn_galleys {
             draw_galley(&mut pixmap, &font_img, &g, bx + (bs - g.size().x) / 2.0, by + (bs - g.size().y) / 2.0, ppp, None);
         }
         y += HEADER_H + 6.0;
     }
 
-    let av_px = (AVATAR_SIZE * ppp).round().max(16.0) as u32;
-    let mut row_texts = Vec::with_capacity(key.rows.len());
-    for row in &key.rows {
-        let av_cx = PAD + AVATAR_SIZE / 2.0;
-        let av_cy = y + ROW_H / 2.0;
-        let r = AVATAR_SIZE / 2.0;
-        if row.speaking {
-            fill_circle(&mut pixmap, tf, av_cx, av_cy, r + 3.5, [VOICE_GREEN.r(), VOICE_GREEN.g(), VOICE_GREEN.b(), 64]);
+    let mut row_draws = Vec::with_capacity(prepared.len());
+    for pr in prepared {
+        let av_cx = PAD + av_size / 2.0;
+        let av_cy = y + row_h / 2.0;
+        let r = av_size / 2.0;
+        if pr.row.speaking {
+            fill_circle(&mut pixmap, tf, av_cx, av_cy, r + 3.0, [VOICE_GREEN.r(), VOICE_GREEN.g(), VOICE_GREEN.b(), 60]);
         }
         let mut drew_avatar = false;
-        if let Some(url) = &row.avatar {
-            let cache_key = format!("{url}@{av_px}");
-            if let Some(Some(av_pix)) = avatars.get(&cache_key) {
+        if let Some(url) = &pr.row.avatar {
+            if let Some(Some(av_pix)) = avatars.get(&format!("{url}@{av_px}")) {
                 pixmap.draw_pixmap(
                     ((av_cx - r) * ppp).round() as i32,
                     ((av_cy - r) * ppp).round() as i32,
@@ -454,85 +540,79 @@ fn render_overlay(
                 drew_avatar = true;
             }
         }
-        let mut initial_galley = None;
         if !drew_avatar {
-            let c = TILE_COLORS[(row.id >> 22) as usize % TILE_COLORS.len()];
+            let c = TILE_COLORS[(pr.row.id >> 22) as usize % TILE_COLORS.len()];
             fill_circle(&mut pixmap, tf, av_cx, av_cy, r, [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]);
-            let ch = row.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-            initial_galley = Some((ctx.fonts(|f| f.layout_no_wrap(ch, bold(13.0), Color32::WHITE)), av_cx, av_cy));
         }
-        if row.speaking {
+        if pr.row.speaking {
             stroke_circle(&mut pixmap, tf, av_cx, av_cy, r + 1.0, 2.0, [VOICE_GREEN.r(), VOICE_GREEN.g(), VOICE_GREEN.b(), 255]);
         }
 
-        let pill_x = PAD + AVATAR_SIZE + 6.0;
-        let pill_w = WIDGET_W - AVATAR_SIZE - 6.0;
-        let pill_y = y + 2.0;
-        let pill_h = ROW_H - 4.0;
-        let pill_rect = (pill_x, pill_y, pill_w, pill_h);
-        let fill = if row.speaking { [20, 22, 26, 230] } else { [17, 18, 20, 196] };
-        let edge = if row.speaking { [VOICE_GREEN.r(), VOICE_GREEN.g(), VOICE_GREEN.b(), 155] } else { [255, 255, 255, 24] };
-        fill_rounded_rect(&mut pixmap, tf, pill_rect, 8.0, fill);
-        stroke_rounded_rect(&mut pixmap, tf, pill_rect, 8.0, 1.0, edge);
+        let mut name_bounds = None;
+        let mut status_bounds = None;
+        let mut live_bounds = None;
+        if pr.pill_w > 0.0 {
+            let pill_x = PAD + av_size + 6.0;
+            let pill_y = y + (row_h - pill_h) / 2.0;
+            let fill = if pr.row.speaking { [11, 12, 14, 196] } else { [11, 12, 14, 150] };
+            fill_rounded_rect(&mut pixmap, tf, (pill_x, pill_y, pr.pill_w, pill_h), 6.0, fill);
+            if pr.row.speaking {
+                stroke_rounded_rect(&mut pixmap, tf, (pill_x, pill_y, pr.pill_w, pill_h), 6.0, 1.0, [VOICE_GREEN.r(), VOICE_GREEN.g(), VOICE_GREEN.b(), 120]);
+            }
 
-        let mut right = pill_x + pill_w - 8.0;
-        let mut live_galley = None;
-        if row.streaming {
-            let g = ctx.fonts(|f| f.layout_no_wrap("LIVE".into(), bold(9.5), Color32::WHITE));
-            let lw = g.size().x + 10.0;
-            let lh = g.size().y + 3.0;
-            let lx = right - lw;
-            let ly = pill_y + (pill_h - lh) / 2.0;
-            let watch_hover = if key.unlocked && !row.is_me {
-                let idx = hitboxes.len();
-                let h = key.hover == Some(idx);
-                hitboxes.push(Hitbox {
-                    x: (lx * ppp).round() as i32,
-                    y: (ly * ppp).round() as i32,
-                    w: (lw * ppp).round() as i32,
-                    h: (lh * ppp).round() as i32,
-                    action: HitAction::WatchStream(row.id),
-                });
-                h
-            } else {
-                false
-            };
-            fill_rounded_rect(&mut pixmap, tf, (lx, ly, lw, lh), 4.0, if watch_hover { [255, 92, 95, 255] } else { [237, 66, 69, 255] });
-            live_galley = Some((g, lx + 5.0, ly + 1.5));
-            right = lx - 6.0;
+            let mut right = pill_x + pr.pill_w - 6.0;
+            if let Some(g) = pr.live_galley {
+                let lw = g.size().x + 10.0;
+                let lh = g.size().y + 3.0;
+                let lx = right - lw;
+                let ly = pill_y + (pill_h - lh) / 2.0;
+                let watch_hover = if key.unlocked && !pr.row.is_me {
+                    let idx = hitboxes.len();
+                    let h = key.hover == Some(idx);
+                    hitboxes.push(Hitbox {
+                        x: (lx * ppp).round() as i32,
+                        y: (ly * ppp).round() as i32,
+                        w: (lw * ppp).round() as i32,
+                        h: (lh * ppp).round() as i32,
+                        action: HitAction::WatchStream(pr.row.id),
+                    });
+                    h
+                } else {
+                    false
+                };
+                fill_rounded_rect(&mut pixmap, tf, (lx, ly, lw, lh), 4.0, if watch_hover { [255, 92, 95, 255] } else { [237, 66, 69, 255] });
+                live_bounds = Some((g, lx + 5.0, ly + 1.5));
+                right = lx - 5.0;
+            }
+            if let Some(g) = pr.status_galley {
+                let gx = right - g.size().x;
+                let gy = pill_y + (pill_h - g.size().y) / 2.0;
+                status_bounds = Some((g, gx, gy));
+                right = gx - 4.0;
+            }
+            if let Some(g) = pr.name_galley.filter(|_| pr.show_name) {
+                let ny = pill_y + (pill_h - g.size().y) / 2.0;
+                name_bounds = Some((g, pill_x + 8.0, ny, right));
+            }
         }
-        let mut status_galley = None;
-        if row.deafened || row.muted {
-            let glyph = if row.deafened { icon::DEAFENED } else { icon::MIC_OFF };
-            let g = ctx.fonts(|f| f.layout_no_wrap(glyph.into(), icon_font(12.5), Color32::from_rgb(0xf2, 0x3f, 0x43)));
-            let gx = right - g.size().x;
-            let gy = pill_y + (pill_h - g.size().y) / 2.0;
-            status_galley = Some((g, gx, gy));
-            right = gx - 5.0;
-        }
-
-        let name_color = if row.speaking { Color32::WHITE } else { Color32::from_rgb(0xb5, 0xba, 0xc1) };
-        let name_galley = ctx.fonts(|f| f.layout_no_wrap(row.name.clone(), medium(13.0), name_color));
-        row_texts.push((initial_galley, live_galley, status_galley, name_galley, pill_x + 9.0, pill_y, pill_h, right));
-        y += ROW_H + ROW_GAP;
+        row_draws.push((pr.initial_galley.map(|g| (g, av_cx, av_cy)), name_bounds, status_bounds, live_bounds));
+        y += row_h + ROW_GAP;
     }
 
-    let extra_galley = if key.extra > 0 {
-        let label = format!("+{} more in voice", key.extra);
-        let pill_x = PAD + AVATAR_SIZE + 6.0;
-        let pill_w = WIDGET_W - AVATAR_SIZE - 6.0;
-        fill_rounded_rect(&mut pixmap, tf, (pill_x, y, pill_w, 22.0), 7.0, [17, 18, 20, 178]);
-        Some((ctx.fonts(|f| f.layout_no_wrap(label, medium(11.5), Color32::from_rgb(0x94, 0x9b, 0xa4))), pill_x + 9.0, y))
-    } else {
-        None
-    };
+    let extra_draw = extra_galley.map(|g| {
+        let ex = PAD + av_size + 6.0;
+        fill_rounded_rect(&mut pixmap, tf, (ex, y, g.size().x + 14.0, 20.0), 6.0, [11, 12, 14, 150]);
+        (g, ex + 7.0, y)
+    });
 
     let font_img = ctx.fonts(|f| f.image());
-    for (initial, live, status, name, nx, py, ph, max_x) in row_texts {
+    for (initial, name, status, live) in row_draws {
         if let Some((g, cx, cy)) = initial {
             draw_galley(&mut pixmap, &font_img, &g, cx - g.size().x / 2.0, cy - g.size().y / 2.0, ppp, None);
         }
-        draw_galley(&mut pixmap, &font_img, &name, nx, py + (ph - name.size().y) / 2.0, ppp, Some(max_x));
+        if let Some((g, nx, ny, max_x)) = name {
+            draw_galley(&mut pixmap, &font_img, &g, nx, ny, ppp, Some(max_x));
+        }
         if let Some((g, sx, sy)) = status {
             draw_galley(&mut pixmap, &font_img, &g, sx, sy, ppp, None);
         }
@@ -540,8 +620,8 @@ fn render_overlay(
             draw_galley(&mut pixmap, &font_img, &g, lx, ly, ppp, None);
         }
     }
-    if let Some((g, ex, ey)) = extra_galley {
-        draw_galley(&mut pixmap, &font_img, &g, ex, ey + (22.0 - g.size().y) / 2.0, ppp, None);
+    if let Some((g, ex, ey)) = extra_draw {
+        draw_galley(&mut pixmap, &font_img, &g, ex, ey + (20.0 - g.size().y) / 2.0, ppp, None);
     }
 
     // tiny-skia is premultiplied RGBA; UpdateLayeredWindow wants premultiplied BGRA.
@@ -564,15 +644,16 @@ fn draw_galley(px: &mut tiny_skia::Pixmap, atlas: &egui::FontImage, galley: &egu
         if range.end > verts.len() {
             continue;
         }
+        // Mesh::add_rect_with_uv appends [left_top, right_top, left_bottom, right_bottom].
         for quad in verts[range].chunks_exact(4) {
-            let (v0, v2) = (&quad[0], &quad[2]);
-            let (u0, u1) = (v0.uv.x, v2.uv.x);
+            let (v0, v3) = (&quad[0], &quad[3]);
+            let (u0, u1) = (v0.uv.x, v3.uv.x);
             // RustCord's epaint marks icon glyphs with negative v coordinates.
-            let (uv_y0, uv_y1) = (v0.uv.y.abs(), v2.uv.y.abs());
+            let (uv_y0, uv_y1) = (v0.uv.y.abs(), v3.uv.y.abs());
             let x0 = ((ox + v0.pos.x) * ppp).round() as i32;
             let y0 = ((oy + v0.pos.y) * ppp).round() as i32;
-            let x1 = ((ox + v2.pos.x) * ppp).round() as i32;
-            let y1 = ((oy + v2.pos.y) * ppp).round() as i32;
+            let x1 = ((ox + v3.pos.x) * ppp).round() as i32;
+            let y1 = ((oy + v3.pos.y) * ppp).round() as i32;
             let (qw, qh) = ((x1 - x0).max(1), (y1 - y0).max(1));
             let [sr, sg, sb, sa] = v0.color.to_srgba_unmultiplied();
             let sa = sa as u32;
@@ -669,17 +750,18 @@ mod win {
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA,
+        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const WM_SYNC: u32 = WM_APP + 2;
-    const WM_HOTKEY_POLL: usize = 1;
+    const WM_POLL: usize = 1;
     const BASE_EX_STYLE: u32 = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
     pub struct Surface {
@@ -713,9 +795,11 @@ mod win {
             poke();
         }
 
-        pub fn set_hotkey(&self, active: bool, key: u32) {
+        pub fn configure(&self, active: bool, key: u32, rustcord_hwnd: isize, has_rpc_game: bool) {
             let prev = HOTKEY_ACTIVE.swap(active, Ordering::AcqRel);
             HOTKEY_VK.store(key, Ordering::Release);
+            RUSTCORD_HWND.store(rustcord_hwnd, Ordering::Release);
+            HAS_RPC_GAME.store(has_rpc_game, Ordering::Release);
             if prev != active {
                 poke();
             }
@@ -723,7 +807,9 @@ mod win {
     }
 
     static HWND_CELL: AtomicIsize = AtomicIsize::new(0);
+    static RUSTCORD_HWND: AtomicIsize = AtomicIsize::new(0);
     static HOTKEY_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static HAS_RPC_GAME: AtomicBool = AtomicBool::new(false);
     static HOTKEY_VK: AtomicU32 = AtomicU32::new(0);
     static ACTION_TX: OnceLock<Mutex<Sender<OverlayAction>>> = OnceLock::new();
     static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
@@ -737,6 +823,7 @@ mod win {
         win_size: (i32, i32),
     }
 
+    #[derive(Default)]
     struct State {
         unlocked: bool,
         visible: bool,
@@ -744,23 +831,9 @@ mod win {
         hover: Option<usize>,
         drag: Drag,
         hotkey_down: bool,
-        topmost_ticks: u32,
+        ticks: u32,
         timer_on: bool,
-    }
-
-    impl Default for State {
-        fn default() -> Self {
-            Self {
-                unlocked: false,
-                visible: false,
-                hitboxes: Vec::new(),
-                hover: None,
-                drag: Drag::default(),
-                hotkey_down: false,
-                topmost_ticks: 0,
-                timer_on: false,
-            }
-        }
+        game_active: bool,
     }
 
     thread_local! {
@@ -937,6 +1010,134 @@ mod win {
         }
     }
 
+    fn window_class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n > 0 {
+            String::from_utf16_lossy(&buf[..n as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn process_path(hwnd: HWND) -> Option<String> {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == 0 {
+            return None;
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe { CloseHandle(h) };
+        (ok != 0 && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
+    }
+
+    fn is_foreground_game(overlay_hwnd: HWND) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() || fg == overlay_hwnd || fg as isize == RUSTCORD_HWND.load(Ordering::Acquire) {
+            return false;
+        }
+        if unsafe { IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 } {
+            return false;
+        }
+        let cls = window_class(fg);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+        let Some(path) = process_path(fg) else { return false };
+        let exe = path.rsplit(['\\', '/']).next().unwrap_or("");
+        const NON_GAMES: &[&str] = &[
+            "explorer.exe",
+            "rustcord.exe",
+            "discord.exe",
+            "discordptb.exe",
+            "discordcanary.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "firefox.exe",
+            "brave.exe",
+            "opera.exe",
+            "opera_gx.exe",
+            "vivaldi.exe",
+            "yandex.exe",
+            "browser.exe",
+            "arc.exe",
+            "code.exe",
+            "devenv.exe",
+            "cursor.exe",
+            "antigravity.exe",
+            "telegram.exe",
+            "whatsapp.exe",
+            "slack.exe",
+            "obs64.exe",
+            "obs32.exe",
+            "taskmgr.exe",
+            "regedit.exe",
+            "mmc.exe",
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "windowsterminal.exe",
+            "conhost.exe",
+            "searchhost.exe",
+            "shellexperiencehost.exe",
+            "startmenuexperiencehost.exe",
+            "applicationframehost.exe",
+            "lockapp.exe",
+            "msiexec.exe",
+        ];
+        if NON_GAMES.contains(&exe) {
+            return false;
+        }
+        const GAME_DIRS: &[&str] = &[
+            "\\steamapps\\",
+            "\\epic games\\",
+            "\\riot games\\",
+            "\\xboxgames\\",
+            "\\gog galaxy\\",
+            "\\ubisoft\\",
+            "\\ea games\\",
+            "\\origin games\\",
+            "\\battlenet\\",
+            "\\roblox\\",
+            "\\minecraft\\",
+            "\\hoyoverse\\",
+            "\\wargaming\\",
+        ];
+        if GAME_DIRS.iter().any(|d| path.contains(d)) || HAS_RPC_GAME.load(Ordering::Acquire) {
+            return true;
+        }
+        // Fullscreen / borderless game covering the entire monitor (including taskbar area).
+        let mut wr: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(fg, &mut wr) == 0 } {
+            return false;
+        }
+        let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+        if mon.is_null() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut mi) == 0 } {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        let covers_monitor = wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom;
+        let style = unsafe { GetWindowLongW(fg, GWL_STYLE) as u32 };
+        let borderless = style & WS_THICKFRAME == 0 || style & WS_CAPTION == 0;
+        covers_monitor && borderless
+    }
+
     fn sync_commands(hwnd: HWND) {
         let cmds: Vec<Cmd> = CMD_RX
             .get()
@@ -965,11 +1166,12 @@ mod win {
             let mut st = st.borrow_mut();
             if want_timer && !st.timer_on {
                 st.timer_on = true;
-                unsafe { SetTimer(hwnd, WM_HOTKEY_POLL, 25, None) };
+                unsafe { SetTimer(hwnd, WM_POLL, 25, None) };
             } else if !want_timer && st.timer_on {
                 st.timer_on = false;
                 st.hotkey_down = false;
-                unsafe { KillTimer(hwnd, WM_HOTKEY_POLL) };
+                st.game_active = false;
+                unsafe { KillTimer(hwnd, WM_POLL) };
             }
         });
     }
@@ -980,10 +1182,12 @@ mod win {
                 sync_commands(hwnd);
                 0
             }
-            WM_TIMER if wp == WM_HOTKEY_POLL => {
-                let down = HOTKEY_ACTIVE.load(Ordering::Acquire) && hotkey_pressed();
+            WM_TIMER if wp == WM_POLL => {
+                let active = HOTKEY_ACTIVE.load(Ordering::Acquire);
+                let down = active && hotkey_pressed();
                 let mut toggle_to: Option<bool> = None;
                 let mut ensure_top = false;
+                let mut check_game = false;
                 STATE.with(|st| {
                     let mut st = st.borrow_mut();
                     if down && !st.hotkey_down {
@@ -991,13 +1195,29 @@ mod win {
                         toggle_to = Some(st.unlocked);
                     }
                     st.hotkey_down = down;
-                    if st.visible {
-                        st.topmost_ticks = st.topmost_ticks.wrapping_add(1);
-                        if st.topmost_ticks.is_multiple_of(60) {
-                            ensure_top = true;
-                        }
+                    st.ticks = st.ticks.wrapping_add(1);
+                    if active && st.ticks.is_multiple_of(8) {
+                        check_game = true;
+                    }
+                    if st.visible && st.ticks.is_multiple_of(60) {
+                        ensure_top = true;
                     }
                 });
+                if check_game {
+                    let game = is_foreground_game(hwnd);
+                    let changed = STATE.with(|st| {
+                        let mut st = st.borrow_mut();
+                        if game != st.game_active {
+                            st.game_active = game;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        emit(OverlayAction::GameActive(game));
+                    }
+                }
                 if let Some(unlocked) = toggle_to {
                     let want_ex = if unlocked { BASE_EX_STYLE } else { BASE_EX_STYLE | WS_EX_TRANSPARENT };
                     unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, want_ex as i32) };
@@ -1056,12 +1276,17 @@ mod win {
                     hit_at(&st.hitboxes, lx, ly).map(|i| st.hitboxes[i].action)
                 });
                 if let Some(action) = hit_act {
-                    emit(match action {
-                        HitAction::ToggleMute => OverlayAction::ToggleMute,
-                        HitAction::ToggleDeafen => OverlayAction::ToggleDeafen,
-                        HitAction::Disconnect => OverlayAction::Disconnect,
-                        HitAction::WatchStream(id) => OverlayAction::WatchStream(discord::model::Id(id)),
-                    });
+                    match action {
+                        HitAction::Lock => {
+                            STATE.with(|st| st.borrow_mut().unlocked = false);
+                            unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, (BASE_EX_STYLE | WS_EX_TRANSPARENT) as i32) };
+                            emit(OverlayAction::SetUnlocked(false));
+                        }
+                        HitAction::ToggleMute => emit(OverlayAction::ToggleMute),
+                        HitAction::ToggleDeafen => emit(OverlayAction::ToggleDeafen),
+                        HitAction::Disconnect => emit(OverlayAction::Disconnect),
+                        HitAction::WatchStream(id) => emit(OverlayAction::WatchStream(discord::model::Id(id))),
+                    }
                 } else if STATE.with(|st| st.borrow().unlocked) {
                     let mut cur = POINT { x: 0, y: 0 };
                     let mut wr: RECT = unsafe { std::mem::zeroed() };
@@ -1106,7 +1331,7 @@ mod win {
                     let mut st = st.borrow_mut();
                     if st.timer_on {
                         st.timer_on = false;
-                        unsafe { KillTimer(hwnd, WM_HOTKEY_POLL) };
+                        unsafe { KillTimer(hwnd, WM_POLL) };
                     }
                 });
                 unsafe { DestroyWindow(hwnd) };
@@ -1133,11 +1358,12 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn overlay_renders_transparent_bgra_with_hitboxes() {
+    fn overlay_renders_visible_text_and_transparent_bgra() {
         let ctx = egui::Context::default();
         crate::style::install_fonts(&ctx);
         let _ = ctx.run(egui::RawInput::default(), |_| {});
         let key = RenderKey {
+            channel_name: "General".into(),
             rows: vec![
                 RowKey { id: 1, name: "Alice".into(), avatar: None, speaking: true, muted: false, deafened: false, streaming: true, is_me: false },
                 RowKey { id: 2, name: "Bob".into(), avatar: None, speaking: false, muted: true, deafened: false, streaming: false, is_me: true },
@@ -1147,7 +1373,8 @@ mod tests {
             self_muted: false,
             self_deaf: false,
             hover: None,
-            key_label: shortcut_label(0),
+            names_mode: OverlayNames::Always,
+            large_avatars: false,
             ppp_bits: 1.0_f32.to_bits(),
             pos: (20, 20),
             avatar_gen: 0,
@@ -1158,7 +1385,10 @@ mod tests {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
         // Corner pixel stays transparent (per-pixel alpha).
         assert_eq!(bgra[3], 0);
-        // 3 header controls + 1 LIVE watch hitbox.
-        assert_eq!(hitboxes.len(), 4);
+        // Verify bright white text pixels were actually rasterized in the BGRA output.
+        let bright_text_pixels = bgra.chunks_exact(4).filter(|p| p[0] > 210 && p[1] > 210 && p[2] > 210 && p[3] > 200).count();
+        assert!(bright_text_pixels > 40, "expected rasterized text pixels, got {bright_text_pixels}");
+        // 4 header controls + 1 LIVE watch hitbox.
+        assert_eq!(hitboxes.len(), 5);
     }
 }
