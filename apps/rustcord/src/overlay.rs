@@ -750,7 +750,7 @@ mod win {
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA,
         AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -932,7 +932,10 @@ mod win {
         let cur_ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
         let want_ex = if unlocked { BASE_EX_STYLE } else { BASE_EX_STYLE | WS_EX_TRANSPARENT };
         if cur_ex != want_ex {
-            unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, want_ex as i32) };
+            unsafe {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, want_ex as i32);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            }
         }
         let (x, y) = clamp_to_screen(s.x, s.y, s.width, s.height);
         unsafe {
@@ -967,7 +970,9 @@ mod win {
                     SourceConstantAlpha: 255,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
-                UpdateLayeredWindow(hwnd, screen_dc, &dst, &size, mem_dc, &src, 0, &blend, ULW_ALPHA);
+                if UpdateLayeredWindow(hwnd, screen_dc, &dst, &size, mem_dc, &src, 0, &blend, ULW_ALPHA) == 0 {
+                    log::warn!("overlay UpdateLayeredWindow failed: {}", GetLastError());
+                }
                 SelectObject(mem_dc, old);
                 DeleteObject(dib);
             }
@@ -1037,23 +1042,24 @@ mod win {
         (ok != 0 && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
     }
 
-    fn is_foreground_game(overlay_hwnd: HWND) -> bool {
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.is_null() || fg == overlay_hwnd || fg as isize == RUSTCORD_HWND.load(Ordering::Acquire) {
-            return false;
-        }
-        if unsafe { IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 } {
-            return false;
-        }
-        let cls = window_class(fg);
-        if matches!(
-            cls.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "Windows.UI.Core.CoreWindow"
-        ) {
-            return false;
-        }
-        let Some(path) = process_path(fg) else { return false };
-        let exe = path.rsplit(['\\', '/']).next().unwrap_or("");
+    fn own_exe_name() -> &'static str {
+        static OWN: OnceLock<String> = OnceLock::new();
+        OWN.get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                .unwrap_or_default()
+        })
+    }
+
+    pub(super) fn classify_foreground_game(
+        path_lower: Option<&str>,
+        own_exe_lower: &str,
+        class_name: &str,
+        covers_monitor: bool,
+        borderless: bool,
+        has_rpc_game: bool,
+    ) -> bool {
         const NON_GAMES: &[&str] = &[
             "explorer.exe",
             "rustcord.exe",
@@ -1094,11 +1100,29 @@ mod win {
             "lockapp.exe",
             "msiexec.exe",
         ];
-        if NON_GAMES.contains(&exe) {
+        let exe = path_lower.and_then(|p| p.rsplit(['\\', '/']).next()).unwrap_or("");
+        if !exe.is_empty() && (NON_GAMES.contains(&exe) || (!own_exe_lower.is_empty() && exe == own_exe_lower)) {
             return false;
+        }
+        const GAME_CLASSES: &[&str] = &[
+            "SDL_app",
+            "UnityWndClass",
+            "UnrealWindow",
+            "GLFW30",
+            "LWJGL",
+            "Valve001",
+            "RiotWindowClass",
+            "CryENGINE",
+            "grcWindow",
+            "RobloxWin",
+            "Cocos2dx",
+        ];
+        if GAME_CLASSES.contains(&class_name) || has_rpc_game {
+            return true;
         }
         const GAME_DIRS: &[&str] = &[
             "\\steamapps\\",
+            "\\steam\\",
             "\\epic games\\",
             "\\riot games\\",
             "\\xboxgames\\",
@@ -1108,34 +1132,80 @@ mod win {
             "\\origin games\\",
             "\\battlenet\\",
             "\\roblox\\",
+            "\\bloxstrap\\",
             "\\minecraft\\",
+            "\\.minecraft\\",
+            "\\tlauncher\\",
+            "\\prismlauncher\\",
+            "\\modrinth\\",
+            "\\curseforge\\",
             "\\hoyoverse\\",
+            "\\hoyoplay\\",
             "\\wargaming\\",
+            "\\games\\",
         ];
-        if GAME_DIRS.iter().any(|d| path.contains(d)) || HAS_RPC_GAME.load(Ordering::Acquire) {
+        if path_lower.is_some_and(|p| GAME_DIRS.iter().any(|d| p.contains(d))) {
             return true;
         }
-        // Fullscreen / borderless game covering the entire monitor (including taskbar area).
+        const GAME_EXES: &[&str] = &[
+            "javaw.exe",
+            "robloxplayerbeta.exe",
+            "geometrydash.exe",
+            "cs2.exe",
+            "dota2.exe",
+            "osu!.exe",
+            "valorant-win64-shipping.exe",
+            "minecraft.windows.exe",
+            "gta5.exe",
+            "r5apex.exe",
+            "fortniteclient-win64-shipping.exe",
+            "eldenring.exe",
+            "overwatch.exe",
+            "hl2.exe",
+            "left4dead2.exe",
+            "tf_win64.exe",
+        ];
+        if !exe.is_empty() && GAME_EXES.contains(&exe) {
+            return true;
+        }
+        // Fullscreen / borderless game covering the monitor (including elevated/anti-cheat windows where OpenProcess fails).
+        covers_monitor && borderless
+    }
+
+    fn is_foreground_game(overlay_hwnd: HWND) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() || fg == overlay_hwnd || fg as isize == RUSTCORD_HWND.load(Ordering::Acquire) {
+            return false;
+        }
+        if unsafe { IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 } {
+            return false;
+        }
+        let cls = window_class(fg);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+        let path = process_path(fg);
         let mut wr: RECT = unsafe { std::mem::zeroed() };
-        if unsafe { GetWindowRect(fg, &mut wr) == 0 } {
-            return false;
+        let mut covers_monitor = false;
+        if unsafe { GetWindowRect(fg, &mut wr) != 0 } {
+            let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+            if !mon.is_null() {
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..unsafe { std::mem::zeroed() }
+                };
+                if unsafe { GetMonitorInfoW(mon, &mut mi) != 0 } {
+                    let mr = mi.rcMonitor;
+                    covers_monitor = wr.left <= mr.left + 2 && wr.top <= mr.top + 2 && wr.right >= mr.right - 2 && wr.bottom >= mr.bottom - 2;
+                }
+            }
         }
-        let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
-        if mon.is_null() {
-            return false;
-        }
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..unsafe { std::mem::zeroed() }
-        };
-        if unsafe { GetMonitorInfoW(mon, &mut mi) == 0 } {
-            return false;
-        }
-        let mr = mi.rcMonitor;
-        let covers_monitor = wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom;
         let style = unsafe { GetWindowLongW(fg, GWL_STYLE) as u32 };
         let borderless = style & WS_THICKFRAME == 0 || style & WS_CAPTION == 0;
-        covers_monitor && borderless
+        classify_foreground_game(path.as_deref(), own_exe_name(), &cls, covers_monitor, borderless, HAS_RPC_GAME.load(Ordering::Acquire))
     }
 
     fn sync_commands(hwnd: HWND) {
@@ -1166,6 +1236,7 @@ mod win {
             let mut st = st.borrow_mut();
             if want_timer && !st.timer_on {
                 st.timer_on = true;
+                st.ticks = 7;
                 unsafe { SetTimer(hwnd, WM_POLL, 25, None) };
             } else if !want_timer && st.timer_on {
                 st.timer_on = false;
@@ -1215,12 +1286,16 @@ mod win {
                         }
                     });
                     if changed {
+                        log::info!("overlay foreground game active: {game}");
                         emit(OverlayAction::GameActive(game));
                     }
                 }
                 if let Some(unlocked) = toggle_to {
                     let want_ex = if unlocked { BASE_EX_STYLE } else { BASE_EX_STYLE | WS_EX_TRANSPARENT };
-                    unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, want_ex as i32) };
+                    unsafe {
+                        SetWindowLongW(hwnd, GWL_EXSTYLE, want_ex as i32);
+                        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                    }
                     emit(OverlayAction::SetUnlocked(unlocked));
                 }
                 if ensure_top {
@@ -1279,7 +1354,10 @@ mod win {
                     match action {
                         HitAction::Lock => {
                             STATE.with(|st| st.borrow_mut().unlocked = false);
-                            unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, (BASE_EX_STYLE | WS_EX_TRANSPARENT) as i32) };
+                            unsafe {
+                                SetWindowLongW(hwnd, GWL_EXSTYLE, (BASE_EX_STYLE | WS_EX_TRANSPARENT) as i32);
+                                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                            }
                             emit(OverlayAction::SetUnlocked(false));
                         }
                         HitAction::ToggleMute => emit(OverlayAction::ToggleMute),
@@ -1390,5 +1468,17 @@ mod tests {
         assert!(bright_text_pixels > 40, "expected rasterized text pixels, got {bright_text_pixels}");
         // 4 header controls + 1 LIVE watch hitbox.
         assert_eq!(hitboxes.len(), 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_game_detection_handles_anticheat_windowed_and_desktop_apps() {
+        assert!(!win::classify_foreground_game(Some(r"c:\program files\rustcord\x.exe"), "x.exe", "egui", true, true, false));
+        assert!(!win::classify_foreground_game(Some(r"c:\program files\google\chrome\application\chrome.exe"), "x.exe", "Chrome_WidgetWin_1", true, true, false));
+        assert!(win::classify_foreground_game(None, "x.exe", "UnrealWindow", false, false, false));
+        assert!(win::classify_foreground_game(None, "x.exe", "SomeAntiCheatProtectedWindow", true, true, false));
+        assert!(win::classify_foreground_game(Some(r"d:\games\mygame\game.exe"), "x.exe", "CustomWin", false, false, false));
+        assert!(win::classify_foreground_game(Some(r"c:\users\u\appdata\local\roblox\versions\v1\robloxplayerbeta.exe"), "x.exe", "RobloxWin", false, false, false));
+        assert!(!win::classify_foreground_game(Some(r"c:\windows\notepad.exe"), "x.exe", "Notepad", false, false, false));
     }
 }
