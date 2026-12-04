@@ -2034,6 +2034,20 @@ impl RustCord {
         }
         // `wave-big:<user>` / `wave-pill:<user>`: that DM with "Wave to …" forced.
         let wave = dev.strip_prefix("wave-big:").map(|n| (n, false)).or_else(|| dev.strip_prefix("wave-pill:").map(|n| (n, true)));
+        // `dm-call`: the first group DM with a call going on, as Discord would
+        // announce it: one person live, one being rung (nothing is sent).
+        if dev == "dm-call" {
+            let group = self.store.dm_list().into_iter().find(|id| self.store.channels.get(id).is_some_and(|c| c.recipients.len() >= 2));
+            if let Some(ch) = group {
+                let people: Vec<Id> = self.store.channels[&ch].recipients.iter().map(|u| u.id).collect();
+                self.store.voice.insert(ch, vec![people[0]]);
+                self.store.voice_flags.entry(people[0]).or_default().streaming = true;
+                self.calls.insert(ch, crate::voice_call::DmCall { ringing: vec![people[1]] });
+            }
+            self.current_guild = None;
+            self.select_channel(group);
+            return;
+        }
         // `dm:<part of a username>` opens that 1:1 DM (profile panel and all).
         if let Some(name) = dev.strip_prefix("dm:").or(wave.map(|w| w.0)) {
             let name = name.to_lowercase();

@@ -1636,19 +1636,12 @@ impl RustCord {
             // button 5 px from the row's end, in place of the ✕.
             let wave = mentions == 0 && self.dm_row_wave(c);
             let wave_w = if wave { 24.0 + 14.0 * 1.15 + 2.0 + ui.painter().layout_no_wrap("  Wave".into(), crate::style::medium(14.0), Color32::WHITE).size().x } else { 0.0 };
-            let dm_live = !wave && self.store.voice.get(&id).is_some_and(|u| u.iter().any(|uid| self.store.voice_flags.get(uid).is_some_and(|f| f.streaming)));
-            let dm_in_call = !wave && !dm_live && self.dm_call_visible(id);
-            let closable = mentions == 0 && (ui.rect_contains_pointer(rect) || selected);
-            let live_w = if dm_live {
-                ui.painter().layout_no_wrap("LIVE".into(), FontId::new(10.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE).size().x + 14.0
-            } else {
-                0.0
-            };
-            let right_slot_w = if mentions > 0 || is_pinned || closable || dm_in_call { 30.0 } else { 4.0 };
             let right_pad = if wave {
                 5.0 + wave_w + 4.0
+            } else if mentions > 0 || is_pinned || selected || resp.hovered() {
+                30.0
             } else {
-                right_slot_w + live_w
+                4.0
             };
             let painter = ui.painter_at(inner.with_max_x(inner.right() - right_pad));
             let name_font = if unread {
@@ -1669,6 +1662,7 @@ impl RustCord {
             // Discord: hovering a DM (or having it open) swaps the pin / badge
             // slot for a small x that closes the DM (it stays in your history).
             let close_slot = Rect::from_center_size(pos2(inner.right() - 16.0, inner.center().y), vec2(24.0, 24.0));
+            let closable = mentions == 0 && (ui.rect_contains_pointer(rect) || selected);
             if wave {
                 let b = Rect::from_min_size(pos2(inner.right() - 5.0 - wave_w, inner.center().y - 16.0), vec2(wave_w, 32.0));
                 let br = ui.interact(b, egui::Id::new(("dm_wave", id.0)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1687,15 +1681,6 @@ impl RustCord {
             } else if is_pinned && mentions == 0 {
                 let c = if resp.hovered() { t.header_primary } else { t.interactive_normal };
                 ui.painter().text(pos2(inner.right() - 16.0, inner.center().y), Align2::CENTER_CENTER, icon::PIN, icon_font(14.0), c);
-            } else if dm_in_call && mentions == 0 {
-                ui.painter().text(pos2(inner.right() - 16.0, inner.center().y), Align2::CENTER_CENTER, icon::SPEAK, icon_font(14.0), Color32::from_rgb(0x23, 0xa5, 0x5a));
-            }
-            if dm_live {
-                let right_edge = if closable || is_pinned || mentions > 0 { inner.right() - 32.0 } else { inner.right() - 8.0 };
-                let g = ui.painter().layout_no_wrap("LIVE".into(), FontId::new(10.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
-                let pill = Rect::from_min_max(pos2(right_edge - g.size().x - 10.0, inner.center().y - 8.0), pos2(right_edge, inner.center().y + 8.0));
-                ui.painter().rect_filled(pill, 8.0, t.danger);
-                ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
             }
             let mut x = name_rect.right() + 6.0;
             // (Discord's DM rows carry no APP tag for bots; only Discord's own

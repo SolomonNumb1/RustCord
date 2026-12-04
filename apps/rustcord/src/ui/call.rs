@@ -43,6 +43,8 @@ struct Tile {
     preview: Option<egui::TextureHandle>,
     /// This is you.
     me: bool,
+    /// Being rung (DM calls): Discord's dimmed tile with a pulsing outline.
+    ringing: bool,
 }
 
 fn rgb(c: u32) -> Color32 {
@@ -280,8 +282,16 @@ impl RustCord {
                 ids.insert(0, me);
             }
         }
+        // A DM call's people being rung have a tile too, as in Discord (and
+        // people who are neither there nor rung have none).
+        let ringing: Vec<Id> = match gid {
+            None => self.calls.get(&channel).map(|c| c.ringing.iter().filter(|u| !ids.contains(u)).copied().collect()).unwrap_or_default(),
+            Some(_) => Vec::new(),
+        };
         ids.into_iter()
-            .map(|id| {
+            .map(|id| (id, false))
+            .chain(ringing.into_iter().map(|id| (id, true)))
+            .map(|(id, ringing)| {
                 let user = if Some(id) == me { self.store.me.clone() } else { self.store.users.get(&id).cloned() };
                 let nick = self.store.nick_in(gid, Some(channel), id);
                 let name = nick.or_else(|| user.as_ref().map(|u| u.display_name().to_string())).unwrap_or_else(|| "Loading…".into());
@@ -296,8 +306,9 @@ impl RustCord {
                 let flags = self.store.voice_flags.get(&id).copied().unwrap_or_default();
                 let (muted, deafened) = if Some(id) == me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
                 let me_tile = Some(id) == me;
-                let streaming = if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming };
-                Tile { id, user, name, color, banner, muted, deafened, server: flags.server_muted, speaking: self.is_speaking(id), streaming, stream_preview: None, preview: None, me: me_tile }
+                let streaming = !ringing && if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming };
+                let speaking = !ringing && self.is_speaking(id);
+                Tile { id, user, name, color, banner, muted, deafened, server: flags.server_muted, speaking, streaming, stream_preview: None, preview: None, me: me_tile, ringing }
             })
             .collect()
     }
@@ -654,6 +665,40 @@ fn square_button(ui: &mut Ui, rect: Rect, id: egui::Id, fill: Color32, hover: Co
 /// One participant: colour or banner, avatar (green ring while talking),
 /// name pill with mute / deafen marks.
 fn paint_tile(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Response {
+    if !tile.ringing {
+        return paint_tile_body(ui, t, rect, tile);
+    }
+    // Discord's ringing tile: the whole tile at 30 %, and around it a 3 px
+    // outline that pulses twice every 2.5 s, growing 2.5 % as it fades.
+    let mut dim = ui.new_child(egui::UiBuilder::new().max_rect(rect.expand(rect.width().max(rect.height()) * 0.0125 + 4.0)));
+    dim.multiply_opacity(0.3);
+    let resp = paint_tile_body(&mut dim, t, rect, tile);
+    let outline = |grow: f32, alpha: f32| {
+        let r = Rect::from_center_size(rect.center(), rect.size() * grow).expand(1.5);
+        dim.painter().rect_stroke(r, 15.5, Stroke::new(3.0_f32, Color32::WHITE.gamma_multiply(alpha)));
+    };
+    if super::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+        outline(1.0, 1.0);
+    } else {
+        let phase = (ui.input(|i| i.time) / 2.5).fract() as f32;
+        // Two pulses: at 0 (fading in over the first 11.56 %) and at 39.04 %,
+        // each gone by 39.02 % / 66.48 %.
+        let pulse = |start: f32, end: f32, fade_in: f32| {
+            let k = (phase - start) / (end - start);
+            (0.0..=1.0).contains(&k).then(|| {
+                let alpha = if phase < fade_in { (phase - start) / (fade_in - start) } else { 1.0 - (phase - fade_in) / (end - fade_in) };
+                (1.0 + 0.025 * k, alpha.clamp(0.0, 1.0))
+            })
+        };
+        if let Some((grow, alpha)) = pulse(0.0, 0.3902, 0.1156).or_else(|| pulse(0.3904, 0.6648, 0.3904)) {
+            outline(grow, alpha);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    resp
+}
+
+fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Response {
     let resp = ui.interact(rect, egui::Id::new(("call_tile", tile.id.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let r = 14.0;
     let p = ui.painter_at(rect.expand(2.0));
@@ -757,14 +802,11 @@ mod tests {
     }
 
     #[test]
-    fn dm_avatars_fit_narrow_and_watching_strips() {
-        let (size, gap) = dm_avatar_layout(500.0, 200.0, 4, false);
+    fn dm_avatars_fit_narrow_calls() {
+        let (size, gap) = dm_avatar_layout(500.0, 200.0, 4);
         assert_eq!(size, 80.0);
         assert_eq!(gap, 32.0);
-        let (size_watch, gap_watch) = dm_avatar_layout(500.0, 90.0, 4, true);
-        assert_eq!(size_watch, 54.0);
-        assert_eq!(gap_watch, 20.0);
-        let (size_tight, gap_tight) = dm_avatar_layout(300.0, 200.0, 8, false);
+        let (size_tight, gap_tight) = dm_avatar_layout(300.0, 200.0, 8);
         assert!(8.0 * size_tight + 7.0 * gap_tight <= 276.0 + 0.01);
     }
 }
@@ -772,15 +814,11 @@ mod tests {
 // ---- DM calls ------------------------------------------------------------------------
 
 /// Avatar size and spacing that keep `count` participants centred inside `avail_w`.
-fn dm_avatar_layout(avail_w: f32, height: f32, count: usize, watching: bool) -> (f32, f32) {
+fn dm_avatar_layout(avail_w: f32, height: f32, count: usize) -> (f32, f32) {
     let count = count.max(1);
     let usable = (avail_w - 24.0).max(32.0);
     let min_gap = 8.0_f32;
-    let (base_size, max_gap) = if watching {
-        ((height * 0.64).clamp(32.0, 54.0), 20.0)
-    } else {
-        ((height * 0.5).clamp(48.0, 80.0), 32.0)
-    };
+    let (base_size, max_gap) = ((height * 0.5).clamp(48.0, 80.0), 32.0);
     let max_size = ((usable - (count - 1) as f32 * min_gap) / count as f32).max(24.0);
     let size = base_size.min(max_size);
     let gap = if count > 1 { ((usable - count as f32 * size) / (count - 1) as f32).clamp(min_gap, max_gap) } else { max_gap };
@@ -862,7 +900,7 @@ impl RustCord {
                     people.push((*uid, self.store.users.get(uid).cloned()));
                 }
             }
-            let (size, gap) = dm_avatar_layout(stage.width(), stage.height(), people.len(), false);
+            let (size, gap) = dm_avatar_layout(stage.width(), stage.height(), people.len());
             let row_w = people.len() as f32 * size + people.len().saturating_sub(1) as f32 * gap;
             let mut x = stage.center().x - row_w / 2.0;
             let p = ui.painter_at(area);
