@@ -7,6 +7,7 @@
 //! quick mute/deafen/disconnect/watch actions without stealing game focus.
 
 use crate::app::RustCord;
+#[cfg(windows)]
 use crate::voice_call::OverlayNames;
 use discord::model::Id;
 use eframe::egui;
