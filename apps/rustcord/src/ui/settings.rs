@@ -3254,7 +3254,7 @@ impl RustCord {
             ui.set_height(40.0);
             ui.label(RichText::new("Toggle Overlay Lock").font(crate::style::medium(16.0)).color(t.header_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = if recording { primary_button(ui, "Press a key…") } else { secondary_button(ui, t, "Edit Keybind") };
+                let b = if recording { primary_button(ui, t, "Press a key…") } else { secondary_button(ui, t, "Edit Keybind") };
                 if b.clicked() {
                     ui.data_mut(|d| d.insert_temp(rec_id, !recording));
                 }
@@ -3282,7 +3282,7 @@ impl RustCord {
         }
         if self.voice.is_some() {
             let label = if self.overlay.unlocked { "Lock Overlay" } else { "Unlock & Move Overlay" };
-            if button_row(ui, t, "Position & quick controls", "Unlock to drag the overlay on screen, mute/deafen, or click LIVE to watch a stream.", label, false) {
+            if button_row(ui, t, "Position & quick controls", "Unlock to drag the overlay on screen, mute/deafen, or click LIVE to watch a stream.", label, ButtonKind::Secondary) {
                 self.overlay.unlocked = !self.overlay.unlocked;
             }
         } else {
