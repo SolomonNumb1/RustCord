@@ -1586,6 +1586,7 @@ impl RustCord {
                 self.api_results.insert(tag, result);
                 if settings {
                     self.apply_discord_settings();
+                    self.sync_rpc_presence();
                 }
             }
             Event::Settings(s) => {
@@ -1632,6 +1633,9 @@ impl RustCord {
                     }
                 }
                 self.sync_rpc_presence();
+            }
+            Event::OwnPresence(p) => {
+                self.store.set_own_presence(&p);
             }
             Event::DetectableGames(apps) => {
                 self.games.set_database(&apps);
