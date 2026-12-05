@@ -211,6 +211,14 @@ pub struct VoicePrefs {
     pub always_preview_video: bool,
     /// "Video Hardware Acceleration": streams and cameras encoded and decoded on the GPU.
     pub video_hardware_acceleration: bool,
+    /// Floating transparent voice overlay (Windows).
+    pub overlay_enabled: bool,
+    /// Hide the overlay while RustCord's own window is in the foreground.
+    pub overlay_hide_focused: bool,
+    /// Overlay lock/unlock shortcut (Windows virtual-key code; 0 = Shift + `).
+    pub overlay_key: u32,
+    /// Saved screen position of the overlay in physical pixels.
+    pub overlay_pos: Option<(i32, i32)>,
 }
 
 impl Default for VoicePrefs {
@@ -242,6 +250,10 @@ impl Default for VoicePrefs {
             camera_device_name: None,
             always_preview_video: false,
             video_hardware_acceleration: true,
+            overlay_enabled: true,
+            overlay_hide_focused: false,
+            overlay_key: 0,
+            overlay_pos: None,
         }
     }
 }
