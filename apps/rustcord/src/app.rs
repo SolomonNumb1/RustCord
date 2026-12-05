@@ -58,6 +58,7 @@ pub enum SettingsTab {
     Accessibility,
     System,
     Language,
+    RegisteredGames,
     ActivityPrivacy,
     Connections,
     Developer,
@@ -419,6 +420,10 @@ pub struct RustCord {
     pub rpc_activities: std::collections::BTreeMap<u64, (String, serde_json::Value)>,
     /// What RustCord last put in your presence, so it's only re-sent when it changes.
     pub rpc_sent: Option<Vec<(String, serde_json::Value)>>,
+    /// Automatically detected running game from `/applications/detectable` and Registered Games.
+    pub games: crate::games::GameTracker,
+    /// Last detected-game activity sent to the backend (`None` until first checked).
+    pub detected_sent: Option<Option<serde_json::Value>>,
     /// When Spotify was last looked at (for "Listening to Spotify").
     pub spotify_at: Option<Instant>,
     /// The gateway session is new: what Spotify plays must be sent even if unchanged.
@@ -743,6 +748,8 @@ impl RustCord {
             soundboard: Default::default(),
             rpc_activities: Default::default(),
             rpc_sent: None,
+            games: crate::games::GameTracker::start(&cc.egui_ctx),
+            detected_sent: None,
             spotify_at: None,
             spotify_fresh: false,
             registry: HashMap::new(),
@@ -1626,6 +1633,9 @@ impl RustCord {
                 }
                 self.sync_rpc_presence();
             }
+            Event::DetectableGames(apps) => {
+                self.games.set_database(&apps);
+            }
             Event::Registry(answer) => {
                 let at = Instant::now();
                 for (user, row) in answer.users {
@@ -1696,6 +1706,8 @@ impl RustCord {
                 self.api_get_once("us:settings", "/users/@me/settings");
                 self.start_registry(false);
                 self.rpc_sent = None;
+                self.detected_sent = None;
+                self.backend.send(Command::FetchDetectableGames);
                 // (A new session starts with a bare presence: Spotify is told again.)
                 self.spotify_fresh = true;
                 self.spotify_at = None;
@@ -2437,6 +2449,7 @@ impl RustCord {
                     "settings-subscriptions" => SettingsTab::Subscriptions,
                     "settings-gifts" => SettingsTab::GiftInventory,
                     "settings-billing" => SettingsTab::Billing,
+                    "settings-games" | "settings-registered-games" => SettingsTab::RegisteredGames,
                     "settings-activity" => SettingsTab::ActivityPrivacy,
                     "settings-appearance" => SettingsTab::Appearance,
                     "settings-process" => SettingsTab::ProcessViewer,
@@ -4053,6 +4066,9 @@ impl eframe::App for RustCord {
         self.last_call_tick();
         self.camera_tick();
         self.spotify_tick();
+        if self.games.poll() {
+            self.sync_rpc_presence();
+        }
         self.spotify_panel_tick(ctx);
         self.spam_warnings_tick();
         self.registry_tick();
