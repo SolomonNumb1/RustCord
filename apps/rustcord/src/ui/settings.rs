@@ -2829,6 +2829,9 @@ impl RustCord {
     // ---- Games & Apps ---------------------------------------------------------
 
     fn registered_games_tab(&mut self, ui: &mut Ui, t: &Theme) {
+        if self.games.processes.is_empty() {
+            self.games.refresh_now();
+        }
         section(ui, t, 0, "Current Game");
         let current = self.games.current.clone();
         let share_on = self.discord_setting("show_current_game", true);

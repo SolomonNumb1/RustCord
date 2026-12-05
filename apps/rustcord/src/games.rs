@@ -10,11 +10,12 @@ use discord::model::DetectableApp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SCAN_INTERVAL: Duration = Duration::from_secs(4);
+const SCAN_INTERVAL: Duration = Duration::from_secs(6);
 const DB_REFRESH_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +288,7 @@ pub fn pick_running_game(procs: &[RunningProcess], index: &DetectableIndex, conf
 /// Snapshot updated by the background process scanner.
 pub struct ScanUpdate {
     pub detected: Option<(String, Option<String>, String)>,
-    pub processes: Vec<RunningProcess>,
+    pub processes: Option<Vec<RunningProcess>>,
 }
 
 /// Manages local game detection state and background process scanning.
@@ -297,6 +298,7 @@ pub struct GameTracker {
     pub current: Option<DetectedGame>,
     pub processes: Vec<RunningProcess>,
     shared: Arc<Mutex<(Arc<DetectableIndex>, GamesConfig)>>,
+    want_processes: Arc<AtomicBool>,
     rx: Receiver<ScanUpdate>,
     wake_tx: Sender<()>,
 }
@@ -306,24 +308,30 @@ impl GameTracker {
         let config = GamesConfig::load();
         let index = Arc::new(DetectableIndex::default());
         let shared = Arc::new(Mutex::new((index, config.clone())));
+        let want_processes = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (wake_tx, wake_rx) = mpsc::channel();
         let shared_bg = shared.clone();
+        let want_bg = want_processes.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("rustcord-games".into())
             .spawn(move || {
+                let mut last_detected: Option<(String, Option<String>, String)> = None;
                 loop {
                     let (idx, cfg) = {
                         let g = shared_bg.lock().expect("games lock");
                         (g.0.clone(), g.1.clone())
                     };
-                    let procs = list_user_processes();
-                    let detected = pick_running_game(&procs, &idx, &cfg);
-                    if tx.send(ScanUpdate { detected, processes: procs }).is_err() {
-                        break;
+                    let want_procs = want_bg.swap(false, Ordering::AcqRel);
+                    let (detected, processes) = scan_os(&idx, &cfg, want_procs);
+                    if detected != last_detected || processes.is_some() {
+                        last_detected = detected.clone();
+                        if tx.send(ScanUpdate { detected, processes }).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
                     }
-                    ctx.request_repaint();
                     let _ = wake_rx.recv_timeout(SCAN_INTERVAL);
                 }
             })
@@ -334,6 +342,7 @@ impl GameTracker {
             current: None,
             processes: Vec::new(),
             shared,
+            want_processes,
             rx,
             wake_tx,
         }
@@ -349,13 +358,20 @@ impl GameTracker {
     }
 
     pub fn sync_config(&self) {
+        self.update_shared_config(true);
+    }
+
+    fn update_shared_config(&self, wake: bool) {
         if let Ok(mut g) = self.shared.lock() {
             g.1 = self.config.clone();
         }
-        let _ = self.wake_tx.send(());
+        if wake {
+            let _ = self.wake_tx.send(());
+        }
     }
 
     pub fn refresh_now(&self) {
+        self.want_processes.store(true, Ordering::Release);
         let _ = self.wake_tx.send(());
     }
 
@@ -366,7 +382,9 @@ impl GameTracker {
             latest = Some(u);
         }
         let Some(u) = latest else { return false };
-        self.processes = u.processes;
+        if let Some(procs) = u.processes {
+            self.processes = procs;
+        }
 
         let changed = match (&self.current, &u.detected) {
             (None, None) => false,
@@ -390,7 +408,7 @@ impl GameTracker {
                 enabled: true,
                 last_played_unix: now_unix(),
             });
-            self.sync_config();
+            self.update_shared_config(false);
             self.current = Some(DetectedGame { exe_key, app_id, name, started_ms });
         } else {
             self.current = None;
@@ -476,31 +494,94 @@ fn pretty_label(exe_name: &str) -> String {
     stem.to_string()
 }
 
-/// Enumerate running user processes (deduplicated by executable path/name).
-pub fn list_user_processes() -> Vec<RunningProcess> {
+fn needs_full_path(exe_lower: &str, index: &DetectableIndex, config: &GamesConfig) -> bool {
+    config.games.iter().any(|g| g.exe_key.contains('/') && g.exe_key.rsplit('/').next() == Some(exe_lower))
+        || index
+            .by_filename
+            .get(exe_lower)
+            .is_some_and(|ids| ids.iter().any(|&i| index.entries[i].pattern.contains('/')))
+}
+
+/// Fast OS process scan: resolves full paths only for executables whose name
+/// matches a multi-segment pattern, avoiding ~250 `OpenProcess` calls on idle ticks.
+fn scan_os(index: &DetectableIndex, config: &GamesConfig, collect_picker: bool) -> (Option<(String, Option<String>, String)>, Option<Vec<RunningProcess>>) {
     let own = own_exe_lower();
     let raw = enumerate_os_processes();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for (pid, raw_name, full_path) in raw {
-        let exe_name = full_path.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(&raw_name);
+    let mut candidates = Vec::new();
+    let mut picker = Vec::new();
+    let mut seen_picker = HashSet::new();
+    let mut seen_cand = HashSet::new();
+
+    for (pid, raw_name, full_opt) in raw {
+        let exe_name = full_opt.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(&raw_name);
         let exe_lower = exe_name.to_lowercase();
         if is_ignored_exe(&exe_lower, &own) {
             continue;
         }
-        let path_lower = full_path.replace('\\', "/").to_lowercase();
-        let dedup_key = if path_lower.is_empty() { exe_lower.clone() } else { path_lower.clone() };
-        if seen.insert(dedup_key) {
-            out.push(RunningProcess {
+        let is_reg = config.games.iter().any(|g| g.exe_key.rsplit('/').next() == Some(exe_lower.as_str()));
+        let in_db = index.by_filename.contains_key(&exe_lower);
+        if is_reg || in_db {
+            let full = if !full_opt.is_empty() {
+                full_opt.clone()
+            } else if needs_full_path(&exe_lower, index, config) {
+                query_process_path(pid)
+            } else {
+                String::new()
+            };
+            let path_lower = full.replace('\\', "/").to_lowercase();
+            let dedup = if path_lower.is_empty() { exe_lower.clone() } else { path_lower.clone() };
+            if seen_cand.insert(dedup) {
+                candidates.push(RunningProcess {
+                    pid,
+                    label: pretty_label(exe_name),
+                    path_lower,
+                    exe_lower: exe_lower.clone(),
+                });
+            }
+        }
+        if collect_picker && seen_picker.insert(exe_lower.clone()) {
+            picker.push(RunningProcess {
                 pid,
                 label: pretty_label(exe_name),
-                path_lower,
+                path_lower: full_opt.replace('\\', "/").to_lowercase(),
                 exe_lower,
             });
         }
     }
-    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
-    out
+
+    let detected = pick_running_game(&candidates, index, config);
+    let out_picker = if collect_picker {
+        picker.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+        Some(picker)
+    } else {
+        None
+    };
+    (detected, out_picker)
+}
+
+#[cfg(windows)]
+fn query_process_path(pid: u32) -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid);
+        if h == 0 {
+            return String::new();
+        }
+        let mut buf = [0u16; 512];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
+        CloseHandle(h);
+        if ok != 0 && n > 0 {
+            String::from_utf16_lossy(&buf[..n as usize])
+        } else {
+            String::new()
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -523,8 +604,6 @@ fn enumerate_os_processes() -> Vec<(u32, String, String)> {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
         fn Process32FirstW(snapshot: isize, entry: *mut Entry) -> i32;
         fn Process32NextW(snapshot: isize, entry: *mut Entry) -> i32;
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
     }
     let mut out = Vec::new();
@@ -539,20 +618,7 @@ fn enumerate_os_processes() -> Vec<(u32, String, String)> {
         while more != 0 {
             if e.pid > 4 {
                 let len = e.exe.iter().position(|c| *c == 0).unwrap_or(e.exe.len());
-                let raw_name = String::from_utf16_lossy(&e.exe[..len]);
-                let mut full = String::new();
-                // PROCESS_QUERY_LIMITED_INFORMATION (0x1000) works for most normal processes;
-                // anti-cheat / elevated processes still keep `raw_name` from the snapshot.
-                let h = OpenProcess(0x1000, 0, e.pid);
-                if h != 0 {
-                    let mut buf = [0u16; 512];
-                    let mut n = buf.len() as u32;
-                    if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0 && n > 0 {
-                        full = String::from_utf16_lossy(&buf[..n as usize]);
-                    }
-                    CloseHandle(h);
-                }
-                out.push((e.pid, raw_name, full));
+                out.push((e.pid, String::from_utf16_lossy(&e.exe[..len]), String::new()));
             }
             more = Process32NextW(snap, &mut e);
         }
@@ -562,19 +628,27 @@ fn enumerate_os_processes() -> Vec<(u32, String, String)> {
 }
 
 #[cfg(target_os = "linux")]
+fn query_process_path(pid: u32) -> String {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
 fn enumerate_os_processes() -> Vec<(u32, String, String)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else { return out };
     for entry in rd.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        let dir = entry.path();
-        let full = std::fs::read_link(dir.join("exe")).ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let comm = std::fs::read_to_string(dir.join("comm")).map(|s| s.trim().to_string()).unwrap_or_default();
-        if !full.is_empty() || (!comm.is_empty() && !comm.starts_with("kworker")) {
-            out.push((pid, comm, full));
+        let comm = std::fs::read_to_string(entry.path().join("comm")).map(|s| s.trim().to_string()).unwrap_or_default();
+        if !comm.is_empty() && !comm.starts_with("kworker") {
+            out.push((pid, comm, String::new()));
         }
     }
     out
+}
+
+#[cfg(target_os = "macos")]
+fn query_process_path(_pid: u32) -> String {
+    String::new()
 }
 
 #[cfg(target_os = "macos")]
